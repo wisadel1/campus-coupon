@@ -33,7 +33,7 @@ public class OrderController {
         return Result.success(orderService.getByOrderNo(orderNo));
     }
 
-    @GetMapping("/pay/callback")
+    @PostMapping("/pay/callback")
     public Result<String> payCallback(@RequestParam String orderNo){
         return Result.success(orderService.handlePayCallback(orderNo));
     }

@@ -22,3 +22,9 @@ mybatis-plus:
 
 server:
   port: 8080
+
+app:
+  cache:
+    template-detail-enabled: true
+  agent:
+    api-key: ${AGENT_API_KEY:YOUR_AGENT_API_KEY}

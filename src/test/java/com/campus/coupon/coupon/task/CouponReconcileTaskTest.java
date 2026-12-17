@@ -1,0 +1,105 @@
+package com.campus.coupon.coupon.task;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.campus.coupon.coupon.constant.CouponRedisKeys;
+import com.campus.coupon.template.entity.CouponTemplate;
+import com.campus.coupon.template.mapper.CouponTemplateMapper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+
+import java.util.Collections;
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class CouponReconcileTaskTest {
+
+    @Mock
+    private CouponTemplateMapper couponTemplateMapper;
+
+    @Mock
+    private StringRedisTemplate stringRedisTemplate;
+
+    @Mock
+    private ValueOperations<String, String> valueOperations;
+
+    @InjectMocks
+    private CouponReconcileTask couponReconcileTask;
+
+    @BeforeAll
+    static void initMybatisPlusTableInfo() {
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        TableInfoHelper.initTableInfo(assistant, CouponTemplate.class);
+    }
+
+    @BeforeEach
+    void setUp() {
+        lenient().when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+    }
+
+    @Test
+    void reconcile_missingKey_usesSetIfAbsentInsteadOfOverwrite() {
+        CouponTemplate t = new CouponTemplate();
+        t.setId(1L);
+        t.setTemplateNo("T1");
+        t.setTotalQuantity(100);
+        t.setIssuedQuantity(30);
+        t.setStatus(1);
+
+        when(couponTemplateMapper.selectList(any()))
+                .thenReturn(List.of(t))
+                .thenReturn(Collections.emptyList());
+        when(valueOperations.get(CouponRedisKeys.stockKey(1L))).thenReturn(null);
+        when(valueOperations.setIfAbsent(CouponRedisKeys.stockKey(1L), "70")).thenReturn(true);
+
+        couponReconcileTask.reconcile();
+
+        verify(valueOperations).setIfAbsent(CouponRedisKeys.stockKey(1L), "70");
+        verify(valueOperations, never()).set(anyString(), anyString());
+    }
+
+    @Test
+    void reconcile_invalidRedisNumber_skipsGracefullyAndContinuesNextTemplate() {
+        CouponTemplate bad = new CouponTemplate();
+        bad.setId(1L);
+        bad.setTemplateNo("T_BAD");
+        bad.setTotalQuantity(100);
+        bad.setIssuedQuantity(10);
+        bad.setStatus(1);
+
+        CouponTemplate good = new CouponTemplate();
+        good.setId(2L);
+        good.setTemplateNo("T_GOOD");
+        good.setTotalQuantity(50);
+        good.setIssuedQuantity(20);
+        good.setStatus(1);
+
+        when(couponTemplateMapper.selectList(any()))
+                .thenReturn(List.of(bad, good))
+                .thenReturn(Collections.emptyList());
+        when(valueOperations.get(CouponRedisKeys.stockKey(1L))).thenReturn("not-a-number");
+        when(valueOperations.get(CouponRedisKeys.stockKey(2L))).thenReturn("30");
+
+        couponReconcileTask.reconcile();
+
+        verify(couponTemplateMapper, times(2)).selectList(any());
+        verify(valueOperations).get(CouponRedisKeys.stockKey(1L));
+        verify(valueOperations).get(CouponRedisKeys.stockKey(2L));
+    }
+}

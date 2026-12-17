@@ -3,7 +3,7 @@ package com.campus.coupon.order.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.campus.coupon.common.BusinessException;
-import com.campus.coupon.coupon.constant.CouponRedisKeys;
+import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.coupon.entity.UserCoupon;
 import com.campus.coupon.coupon.mapper.UserCouponMapper;
 import com.campus.coupon.order.constant.OrderStatus;
@@ -12,12 +12,9 @@ import com.campus.coupon.order.dto.OrderResponse;
 import com.campus.coupon.order.entity.Order;
 import com.campus.coupon.order.mapper.OrderMapper;
 import com.campus.coupon.order.service.OrderService;
-import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.data.redis.connection.SortParameters;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -35,16 +32,10 @@ public class OrderServiceImpl implements OrderService {
     private UserCouponMapper userCouponMapper;
 
     @Resource
-    private CouponTemplateMapper couponTemplateMapper;
-
-    @Resource
     private OrderTokenConsumer orderTokenConsumer;
 
     @Resource
     private TransactionTemplate transactionTemplate;
-
-    @Resource
-    private StringRedisTemplate stringRedisTemplate;
 
     @Override
     public OrderResponse createOrder(OrderCreateRequest request){
@@ -56,7 +47,11 @@ public class OrderServiceImpl implements OrderService {
                         .eq(UserCoupon::getUserId, request.getUserId())
         );
         if(coupon == null){
-            throw new BusinessException(3002, "优惠券不存在或不属于当前用户");
+            throw new BusinessException(ErrorCode.USER_COUPON_NOT_FOUND);
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if(coupon.getExpireTime() != null && coupon.getExpireTime().isBefore(now)){
+            throw new BusinessException(ErrorCode.USER_COUPON_EXPIRED);
         }
 
         String orderNo = generateOrderNo();
@@ -68,9 +63,9 @@ public class OrderServiceImpl implements OrderService {
         order.setCouponNo(request.getCouponNo());
         order.setAmount(BigDecimal.ZERO);
         order.setStatus(OrderStatus.CREATED);
-        order.setCreatedAt(LocalDateTime.now());
+        order.setCreatedAt(now);
         order.setCancelledAt(null);
-        order.setExpireTime(LocalDateTime.now().plusMinutes(30));
+        order.setExpireTime(now.plusMinutes(30));
 
         try{
             transactionTemplate.executeWithoutResult(status ->{
@@ -82,13 +77,13 @@ public class OrderServiceImpl implements OrderService {
                                 .set(UserCoupon::getStatus, 1)
                                 .set(UserCoupon::getOrderNo, orderNo));
                 if(updated != 1){
-                    throw new BusinessException(3003, "优惠券已被使用或锁定");
+                    throw new BusinessException(ErrorCode.USER_COUPON_UNAVAILABLE);
                 }
                 orderMapper.insert(order);
             });
         }catch (DuplicateKeyException e){
             log.warn("订单号重复：orderNo={}", orderNo);
-            throw new BusinessException(3001, "请勿重复提交");
+            throw new BusinessException(ErrorCode.ORDER_DUPLICATE_SUBMIT);
         }
 
         return toResponse(order);
@@ -101,7 +96,7 @@ public class OrderServiceImpl implements OrderService {
                         .eq(Order::getOrderNo, OrderNo)
         );
         if(order == null){
-            throw new BusinessException(3004, "订单不存在");
+            throw new BusinessException(ErrorCode.ORDER_NOT_FOUND);
         }
         return toResponse(order);
     }
@@ -112,10 +107,10 @@ public class OrderServiceImpl implements OrderService {
                 new LambdaQueryWrapper<Order>().eq(Order::getOrderNo, orderNo)
         );
         if(order == null){
-            throw new BusinessException(3004, "订单不存在");
+            throw new BusinessException(ErrorCode.ORDER_NOT_FOUND);
         }
 
-        boolean cancelled = transactionTemplate.execute(status ->{
+        Boolean cancelled = transactionTemplate.execute(status ->{
             int rows = orderMapper.update(null,
                     new LambdaUpdateWrapper<Order>()
                             .eq(Order::getOrderNo, orderNo)
@@ -135,39 +130,39 @@ public class OrderServiceImpl implements OrderService {
                             .set(UserCoupon::getOrderNo, null));
 
             if(couponRows != 1){
-                log.error("订单[{}]取消成功但回滚失败，需人工核对", orderNo);
+                log.error("订单[{}]取消回滚优惠券失败，触发事务回滚：reason={}", orderNo, reason);
+                throw new BusinessException(ErrorCode.ORDER_COUPON_ROLLBACK_FAILED);
             }
 
             return true;
         });
 
-        return cancelled;
+        return Boolean.TRUE.equals(cancelled);
     }
 
-    // TODO: 这里不能简单的将cancelled订单设置为paid，需要根据订单支付时间与过期时间进行评判，如果支付晚于过期则退款
     @Override
     public String handlePayCallback(String orderNo){
         int rows = orderMapper.update(null,
                 new LambdaUpdateWrapper<Order>()
                         .eq(Order::getOrderNo, orderNo)
-                        .in(Order::getStatus, OrderStatus.CREATED, OrderStatus.CANCELLED)
+                        .eq(Order::getStatus, OrderStatus.CREATED)
                         .set(Order::getStatus, OrderStatus.PAID)
                         .set(Order::getPaidAt, LocalDateTime.now()));
         if(rows == 1){
             return "PAID";
         }
-    // TODO: 为了防止同一订单被多次支付，需要设置状态锁，引入processing
         Order current = orderMapper.selectOne(
                 new LambdaQueryWrapper<Order>()
                         .eq(Order::getOrderNo, orderNo)
         );
         if(current == null){
-            throw new BusinessException(3004, "订单不存在");
+            throw new BusinessException(ErrorCode.ORDER_NOT_FOUND);
         }
         if(OrderStatus.PAID.equals(current.getStatus())){
             log.info("重复支付回调，订单[{}]已支付", orderNo);
             return "PAID";
         }
+        log.warn("订单[{}]当前状态为{}，无法流转为PAID，需触发退款", orderNo, current.getStatus());
         return "REFUND_REQUIRED";
     }
 

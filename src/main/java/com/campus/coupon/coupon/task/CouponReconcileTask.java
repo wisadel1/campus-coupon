@@ -1,7 +1,7 @@
 package com.campus.coupon.coupon.task;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
-import com.campus.coupon.coupon.mapper.UserCouponMapper;
 import com.campus.coupon.template.entity.CouponTemplate;
 import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import jakarta.annotation.Resource;
@@ -21,26 +21,58 @@ public class CouponReconcileTask {
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
-
-    // TODO:此处检查应当设置一个时间点，对账检查过去的发放操作中mysql与redis是否保持一致，其次应当对当前余量进行检查，此时异常应当出现于初始化或者回溯，需要人工调整
     @Scheduled(fixedDelay = 5 * 60 * 1000)
-    private void reconcile(){
-        List<CouponTemplate> templates = couponTemplateMapper.selectList(null);
-        for(CouponTemplate t : templates){
-            String key = CouponRedisKeys.stockKey(t.getId());
-            String redisStock = stringRedisTemplate.opsForValue().get(key);
-            if(redisStock == null){
-                log.warn("模板[{}] Redis库存缺失，按DB剩余量补录", t.getTemplateNo());
-                int remaining = Math.max(0, t.getTotalQuantity() - t.getIssuedQuantity());
-                stringRedisTemplate.opsForValue().set(key, String.valueOf(remaining));
-                continue;
+    public void reconcile() {
+        long lastId = 0L;
+        while (true) {
+            List<CouponTemplate> templates = couponTemplateMapper.selectList(
+                    new LambdaQueryWrapper<CouponTemplate>()
+                            .eq(CouponTemplate::getStatus, 1)
+                            .gt(CouponTemplate::getId, lastId)
+                            .orderByAsc(CouponTemplate::getId)
+                            .last("LIMIT 100")
+            );
+            if (templates.isEmpty()) {
+                break;
             }
-            long diff = Long.parseLong(redisStock) - (t.getTotalQuantity() - t.getIssuedQuantity());
-            if(Math.abs(diff) > 0){
-                log.warn("模板[{}] Redis库存与DB差异：redis{}，dbRemaining={}，diff={}",
-                        t.getTemplateNo(), redisStock, t.getTotalQuantity() - t.getIssuedQuantity(),
-                        diff);
+
+            for (CouponTemplate t : templates) {
+                lastId = t.getId();
+                reconcileSingleTemplate(t);
             }
+        }
+    }
+
+    private void reconcileSingleTemplate(CouponTemplate t) {
+        String key = CouponRedisKeys.stockKey(t.getId());
+        int dbRemaining = Math.max(0, t.getTotalQuantity() - t.getIssuedQuantity());
+
+        String redisStock = stringRedisTemplate.opsForValue().get(key);
+        if (redisStock == null) {
+            Boolean inserted = stringRedisTemplate.opsForValue()
+                    .setIfAbsent(key, String.valueOf(dbRemaining));
+            if (Boolean.TRUE.equals(inserted)) {
+                log.warn("模板[{}] Redis库存缺失，已安全补录(setIfAbsent)为 {}",
+                        t.getTemplateNo(), dbRemaining);
+            } else {
+                log.info("模板[{}] Redis库存已被并发初始化，跳过对账补录", t.getTemplateNo());
+            }
+            return;
+        }
+
+        long parsedRedisStock;
+        try {
+            parsedRedisStock = Long.parseLong(redisStock);
+        } catch (NumberFormatException e) {
+            log.error("模板[{}] Redis库存数据格式异常，跳过本条核对：raw={}",
+                    t.getTemplateNo(), redisStock, e);
+            return;
+        }
+
+        long diff = parsedRedisStock - dbRemaining;
+        if (diff != 0) {
+            log.warn("模板[{}] Redis库存与DB差异：redis={}, dbRemaining={}, diff={}",
+                    t.getTemplateNo(), parsedRedisStock, dbRemaining, diff);
         }
     }
 }

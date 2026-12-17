@@ -24,11 +24,15 @@ public class OrderTimeoutTask {
 
     @Scheduled(fixedDelay = 60_000)
     public void scanTimeoutOrders(){
+        LocalDateTime cutoff = LocalDateTime.now().minusSeconds(60);
+        long lastId = 0L;
         while(true) {
             List<Order> timeoutOrders = orderMapper.selectList(
                     new LambdaQueryWrapper<Order>()
                             .eq(Order::getStatus, OrderStatus.CREATED)
-                            .lt(Order::getExpireTime, LocalDateTime.now())
+                            .lt(Order::getExpireTime, cutoff)
+                            .gt(Order::getId, lastId)
+                            .orderByAsc(Order::getId)
                             .last("LIMIT 100")
             );
 
@@ -38,6 +42,7 @@ public class OrderTimeoutTask {
 
             log.info("扫描到{}笔超时订单", timeoutOrders.size());
             for(Order order : timeoutOrders){
+                lastId = order.getId();
                 try{
                     boolean cancelled = orderService.cancelOrder(order.getOrderNo(), "TIMEOUT");
                     log.info("超时关单：orderNo={}, cancelled={}", order.getOrderNo(), cancelled);

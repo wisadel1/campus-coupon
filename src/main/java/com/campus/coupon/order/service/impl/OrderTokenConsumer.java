@@ -1,6 +1,7 @@
 package com.campus.coupon.order.service.impl;
 
 import com.campus.coupon.common.BusinessException;
+import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.order.constant.OrderRedisKeys;
 import jakarta.annotation.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -14,7 +15,7 @@ public class OrderTokenConsumer {
     public void consumerOrThrow(Long userId, String token){
         Boolean deleted = stringRedisTemplate.delete(OrderRedisKeys.submitTokenKey(userId, token));
         if(!deleted){
-            throw new BusinessException(3001, "请勿重复提交");
+            throw new BusinessException(ErrorCode.ORDER_DUPLICATE_SUBMIT);
         }
     }
 }
