@@ -7,6 +7,7 @@ import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
 import com.campus.coupon.template.constant.TemplateRedisKeys;
+import com.campus.coupon.template.dto.TemplateClaimMeta;
 import com.campus.coupon.template.dto.TemplateCreateRequest;
 import com.campus.coupon.template.dto.TemplateResponse;
 import com.campus.coupon.template.entity.CouponTemplate;
@@ -272,5 +273,79 @@ class CouponTemplateServiceImplTest {
 
         verify(valueOperations).increment(CouponRedisKeys.stockKey(10L), 50L);
         verify(stringRedisTemplate).delete(TemplateRedisKeys.detailKey("T202601"));
+        verify(stringRedisTemplate).delete(TemplateRedisKeys.claimMetaKey("T202601"));
+    }
+
+    @Test
+    void getClaimMetaByTemplateNo_cacheHit_skipsDatabase() {
+        TemplateClaimMeta cached = new TemplateClaimMeta();
+        cached.setId(10L);
+        cached.setTemplateNo("T202601");
+        cached.setStatus(1);
+        cached.setValidStart(sampleTemplate.getValidStart());
+        cached.setValidEnd(sampleTemplate.getValidEnd());
+        when(valueOperations.get(TemplateRedisKeys.claimMetaKey("T202601")))
+                .thenReturn(JSON.toJSONString(cached));
+
+        TemplateClaimMeta result = couponTemplateService.getClaimMetaByTemplateNo("T202601");
+
+        assertEquals(10L, result.getId());
+        assertEquals("T202601", result.getTemplateNo());
+        verify(couponTemplateMapper, never()).selectOne(any());
+    }
+
+    @Test
+    void getClaimMetaByTemplateNo_nullCacheHit_blocksPenetration() {
+        when(valueOperations.get(TemplateRedisKeys.claimMetaKey("T_MISSING")))
+                .thenReturn("__NULL__");
+
+        BusinessException ex = assertThrows(
+                BusinessException.class,
+                () -> couponTemplateService.getClaimMetaByTemplateNo("T_MISSING")
+        );
+
+        assertEquals(ErrorCode.TEMPLATE_NOT_FOUND.getCode(), ex.getCode());
+        verify(couponTemplateMapper, never()).selectOne(any());
+    }
+
+    @Test
+    void getClaimMetaByTemplateNo_concurrentMisses_coalescedBySingleflight() throws Exception {
+        String cacheKey = TemplateRedisKeys.claimMetaKey("T202601");
+        when(valueOperations.get(cacheKey)).thenReturn(null);
+
+        AtomicInteger dbCalls = new AtomicInteger(0);
+        when(couponTemplateMapper.selectOne(any())).thenAnswer(invocation -> {
+            dbCalls.incrementAndGet();
+            Thread.sleep(60);
+            return sampleTemplate;
+        });
+
+        int threads = 20;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Callable<TemplateClaimMeta>> tasks = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                tasks.add(() -> {
+                    ready.countDown();
+                    start.await();
+                    return couponTemplateService.getClaimMetaByTemplateNo("T202601");
+                });
+            }
+            List<Future<TemplateClaimMeta>> futures = new ArrayList<>();
+            for (Callable<TemplateClaimMeta> task : tasks) {
+                futures.add(pool.submit(task));
+            }
+            ready.await();
+            start.countDown();
+
+            for (Future<TemplateClaimMeta> future : futures) {
+                assertEquals(10L, future.get().getId());
+            }
+            assertEquals(1, dbCalls.get());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

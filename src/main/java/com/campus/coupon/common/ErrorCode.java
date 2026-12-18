@@ -30,7 +30,8 @@ public enum ErrorCode {
     REDIS_UNAVAILABLE(9001, "Redis服务暂时不可用"),
     STOCK_CACHE_MISSING(9002, "Redis库存不存在"),
     STOCK_CACHE_INVALID(9003, "Redis库存数据格式异常"),
-    STOCK_DATA_INCONSISTENT(9004, "库存数据不一致");
+    STOCK_DATA_INCONSISTENT(9004, "库存数据不一致"),
+    MQ_SEND_FAILED(9005, "领券消息投递失败");
 
     private final Integer code;
     private final String message;

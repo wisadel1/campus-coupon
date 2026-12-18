@@ -4,17 +4,24 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
+import com.campus.coupon.coupon.constant.ClaimStatus;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
 import com.campus.coupon.coupon.dto.ClaimRequest;
+import com.campus.coupon.coupon.dto.ClaimStatusResponse;
 import com.campus.coupon.coupon.entity.UserCoupon;
 import com.campus.coupon.coupon.mapper.UserCouponMapper;
+import com.campus.coupon.coupon.mq.CouponClaimMessage;
+import com.campus.coupon.coupon.mq.CouponClaimProducer;
+import com.campus.coupon.template.dto.TemplateClaimMeta;
 import com.campus.coupon.template.entity.CouponTemplate;
 import com.campus.coupon.template.mapper.CouponTemplateMapper;
+import com.campus.coupon.template.service.CouponTemplateService;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -22,13 +29,13 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -36,8 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -46,6 +53,9 @@ import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class CouponClaimServiceImplTest {
+
+    @Mock
+    private CouponTemplateService couponTemplateService;
 
     @Mock
     private CouponTemplateMapper couponTemplateMapper;
@@ -57,19 +67,22 @@ class CouponClaimServiceImplTest {
     private StringRedisTemplate stringRedisTemplate;
 
     @Mock
-    private ValueOperations<String, String> valueOperations;
-
-    @Mock
     private RedisScript<Long> couponDeductScript;
 
     @Mock
     private TransactionTemplate transactionTemplate;
 
+    @Mock
+    private CouponClaimProducer couponClaimProducer;
+
+    @Mock
+    private CouponClaimStateHelper claimStateHelper;
+
     @InjectMocks
     private CouponClaimServiceImpl couponClaimService;
 
     private ClaimRequest request;
-    private CouponTemplate activeTemplate;
+    private TemplateClaimMeta activeTemplate;
 
     @BeforeAll
     static void initMybatisPlusTableInfo() {
@@ -80,20 +93,19 @@ class CouponClaimServiceImplTest {
 
     @BeforeEach
     void setUp() {
+        ReflectionTestUtils.setField(couponClaimService, "asyncEnabled", false);
+
         request = new ClaimRequest();
         request.setTemplateNo("T202601");
         request.setUserId(1001L);
 
-        activeTemplate = new CouponTemplate();
+        activeTemplate = new TemplateClaimMeta();
         activeTemplate.setId(10L);
         activeTemplate.setTemplateNo("T202601");
-        activeTemplate.setTotalQuantity(100);
-        activeTemplate.setIssuedQuantity(10);
         activeTemplate.setStatus(1);
         activeTemplate.setValidStart(LocalDateTime.now().minusDays(1));
         activeTemplate.setValidEnd(LocalDateTime.now().plusDays(1));
 
-        lenient().when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().doAnswer(invocation -> {
             Consumer<TransactionStatus> action = invocation.getArgument(0);
             action.accept(mock(TransactionStatus.class));
@@ -102,11 +114,13 @@ class CouponClaimServiceImplTest {
     }
 
     @Test
-    void claim_success_insertsCouponAndIncrementsIssuedQuantity() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
+    void claim_syncSuccess_insertsCouponAndMarksSuccess() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
         when(stringRedisTemplate.execute(
                 eq(couponDeductScript),
-                eq(Collections.singletonList(CouponRedisKeys.stockKey(10L)))
+                eq(Arrays.asList(CouponRedisKeys.stockKey(10L), CouponRedisKeys.claimedUsersKey(10L))),
+                eq("1001"),
+                any()
         )).thenReturn(1L);
         when(couponTemplateMapper.update(eq(null), any())).thenReturn(1);
 
@@ -116,12 +130,39 @@ class CouponClaimServiceImplTest {
         assertTrue(couponNo.startsWith("C"));
         verify(userCouponMapper).insert(any(UserCoupon.class));
         verify(couponTemplateMapper).update(eq(null), any());
-        verify(valueOperations, never()).increment(any());
+        verify(claimStateHelper).markClaimStatus(couponNo, ClaimStatus.SUCCESS);
+        verify(couponClaimProducer, never()).sendClaimMessage(any());
+    }
+
+    @Test
+    void claim_asyncSuccess_marksProcessingAndSendsMqWithoutTouchingDb() {
+        ReflectionTestUtils.setField(couponClaimService, "asyncEnabled", true);
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(
+                eq(couponDeductScript),
+                eq(Arrays.asList(CouponRedisKeys.stockKey(10L), CouponRedisKeys.claimedUsersKey(10L))),
+                eq("1001"),
+                any()
+        )).thenReturn(1L);
+
+        String couponNo = couponClaimService.claim(request);
+
+        assertNotNull(couponNo);
+        assertTrue(couponNo.startsWith("C"));
+        verify(claimStateHelper).markClaimStatus(couponNo, ClaimStatus.PROCESSING);
+        ArgumentCaptor<CouponClaimMessage> msgCaptor = ArgumentCaptor.forClass(CouponClaimMessage.class);
+        verify(couponClaimProducer).sendClaimMessage(msgCaptor.capture());
+        assertEquals(couponNo, msgCaptor.getValue().getCouponNo());
+        assertEquals(10L, msgCaptor.getValue().getTemplateId());
+        assertEquals(1001L, msgCaptor.getValue().getUserId());
+        verify(userCouponMapper, never()).insert(any(UserCoupon.class));
+        verify(couponTemplateMapper, never()).selectOne(any());
     }
 
     @Test
     void claim_templateNotFound_throwsTemplateNotFound() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(null);
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601"))
+                .thenThrow(new BusinessException(ErrorCode.TEMPLATE_NOT_FOUND));
 
         BusinessException ex = assertThrows(
                 BusinessException.class,
@@ -129,13 +170,13 @@ class CouponClaimServiceImplTest {
         );
 
         assertEquals(ErrorCode.TEMPLATE_NOT_FOUND.getCode(), ex.getCode());
-        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), any());
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any(), any());
     }
 
     @Test
     void claim_templateDisabled_throwsWithoutTouchingRedis() {
         activeTemplate.setStatus(0);
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
 
         BusinessException ex = assertThrows(
                 BusinessException.class,
@@ -143,13 +184,13 @@ class CouponClaimServiceImplTest {
         );
 
         assertEquals(ErrorCode.TEMPLATE_DISABLED.getCode(), ex.getCode());
-        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), any());
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any(), any());
     }
 
     @Test
     void claim_templateExpired_throwsWithoutTouchingRedis() {
         activeTemplate.setValidEnd(LocalDateTime.now().minusMinutes(1));
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
 
         BusinessException ex = assertThrows(
                 BusinessException.class,
@@ -157,13 +198,13 @@ class CouponClaimServiceImplTest {
         );
 
         assertEquals(ErrorCode.TEMPLATE_NOT_ACTIVE.getCode(), ex.getCode());
-        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), any());
+        verify(stringRedisTemplate, never()).execute(any(RedisScript.class), anyList(), any(), any());
     }
 
     @Test
     void claim_redisUnavailable_throwsRedisUnavailable() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any()))
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any()))
                 .thenThrow(new RedisConnectionFailureException("redis down"));
 
         BusinessException ex = assertThrows(
@@ -173,12 +214,28 @@ class CouponClaimServiceImplTest {
 
         assertEquals(ErrorCode.REDIS_UNAVAILABLE.getCode(), ex.getCode());
         verify(userCouponMapper, never()).insert(any(UserCoupon.class));
+        verify(couponClaimProducer, never()).sendClaimMessage(any());
     }
 
     @Test
-    void claim_redisInsufficient_throwsWithoutTouchingDb() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any())).thenReturn(0L);
+    void claim_redisRepeatedClaim_throwsRepeatedClaimWithoutTouchingDbOrMq() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any())).thenReturn(-1L);
+
+        BusinessException ex = assertThrows(
+                BusinessException.class,
+                () -> couponClaimService.claim(request)
+        );
+
+        assertEquals(ErrorCode.TEMPLATE_REPEATED_CLAIM.getCode(), ex.getCode());
+        verify(userCouponMapper, never()).insert(any(UserCoupon.class));
+        verify(couponClaimProducer, never()).sendClaimMessage(any());
+    }
+
+    @Test
+    void claim_redisInsufficient_throwsWithoutTouchingDbOrMq() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any())).thenReturn(0L);
 
         BusinessException ex = assertThrows(
                 BusinessException.class,
@@ -187,12 +244,13 @@ class CouponClaimServiceImplTest {
 
         assertEquals(ErrorCode.TEMPLATE_STOCK_INSUFFICIENT.getCode(), ex.getCode());
         verify(userCouponMapper, never()).insert(any(UserCoupon.class));
+        verify(couponClaimProducer, never()).sendClaimMessage(any());
     }
 
     @Test
-    void claim_duplicateKey_rollsBackRedisAndThrowsRepeatedClaim() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any())).thenReturn(1L);
+    void claim_syncDuplicateKey_rollsBackStockOnlyAndThrowsRepeatedClaim() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any())).thenReturn(1L);
         when(userCouponMapper.insert(any(UserCoupon.class)))
                 .thenThrow(new DuplicateKeyException("uk_user_template"));
 
@@ -202,13 +260,13 @@ class CouponClaimServiceImplTest {
         );
 
         assertEquals(ErrorCode.TEMPLATE_REPEATED_CLAIM.getCode(), ex.getCode());
-        verify(valueOperations).increment(CouponRedisKeys.stockKey(10L));
+        verify(claimStateHelper).rollbackRedisStockOnly(eq(10L), eq(1001L), any());
     }
 
     @Test
-    void claim_templateUpdateZeroRows_rollsBackRedisAndThrowsInsufficient() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any())).thenReturn(1L);
+    void claim_syncTemplateUpdateZeroRows_rollsBackFullClaimAndThrowsInsufficient() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any())).thenReturn(1L);
         when(couponTemplateMapper.update(eq(null), any())).thenReturn(0);
 
         BusinessException ex = assertThrows(
@@ -217,13 +275,13 @@ class CouponClaimServiceImplTest {
         );
 
         assertEquals(ErrorCode.TEMPLATE_STOCK_INSUFFICIENT.getCode(), ex.getCode());
-        verify(valueOperations).increment(CouponRedisKeys.stockKey(10L));
+        verify(claimStateHelper).rollbackRedisClaim(eq(10L), eq(1001L), any());
     }
 
     @Test
-    void claim_unexpectedDbError_rollsBackRedisAndRethrows() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any())).thenReturn(1L);
+    void claim_syncUnexpectedDbError_rollsBackFullClaimAndRethrows() {
+        when(couponTemplateService.getClaimMetaByTemplateNo("T202601")).thenReturn(activeTemplate);
+        when(stringRedisTemplate.execute(eq(couponDeductScript), anyList(), any(), any())).thenReturn(1L);
         when(userCouponMapper.insert(any(UserCoupon.class)))
                 .thenThrow(new DataAccessResourceFailureException("mysql timeout"));
 
@@ -232,21 +290,43 @@ class CouponClaimServiceImplTest {
                 () -> couponClaimService.claim(request)
         );
 
-        verify(valueOperations).increment(CouponRedisKeys.stockKey(10L));
+        verify(claimStateHelper).rollbackRedisClaim(eq(10L), eq(1001L), any());
     }
 
     @Test
-    void claim_redisRollbackFails_doesNotMaskPrimaryException() {
-        when(couponTemplateMapper.selectOne(any())).thenReturn(activeTemplate);
-        when(stringRedisTemplate.execute(eq(couponDeductScript), any())).thenReturn(1L);
-        when(userCouponMapper.insert(any(UserCoupon.class)))
-                .thenThrow(new DataAccessResourceFailureException("mysql down"));
-        when(valueOperations.increment(CouponRedisKeys.stockKey(10L)))
-                .thenThrow(new RedisConnectionFailureException("redis also down"));
+    void getClaimStatus_returnsRedisStatusWhenPresent() {
+        when(claimStateHelper.getClaimStatus("C123")).thenReturn(ClaimStatus.PROCESSING);
 
-        assertThrows(
-                DataAccessResourceFailureException.class,
-                () -> couponClaimService.claim(request)
+        ClaimStatusResponse response = couponClaimService.getClaimStatus("C123");
+
+        assertEquals("C123", response.getCouponNo());
+        assertEquals(ClaimStatus.PROCESSING, response.getStatus());
+        verify(userCouponMapper, never()).selectOne(any());
+    }
+
+    @Test
+    void getClaimStatus_fallsBackToDbWhenRedisMissing() {
+        when(claimStateHelper.getClaimStatus("C123")).thenReturn(null);
+        UserCoupon existing = new UserCoupon();
+        existing.setCouponNo("C123");
+        when(userCouponMapper.selectOne(any())).thenReturn(existing);
+
+        ClaimStatusResponse response = couponClaimService.getClaimStatus("C123");
+
+        assertEquals("C123", response.getCouponNo());
+        assertEquals(ClaimStatus.SUCCESS, response.getStatus());
+    }
+
+    @Test
+    void getClaimStatus_throwsNotFoundWhenBothMissing() {
+        when(claimStateHelper.getClaimStatus("C404")).thenReturn(null);
+        when(userCouponMapper.selectOne(any())).thenReturn(null);
+
+        BusinessException ex = assertThrows(
+                BusinessException.class,
+                () -> couponClaimService.getClaimStatus("C404")
         );
+
+        assertEquals(ErrorCode.USER_COUPON_NOT_FOUND.getCode(), ex.getCode());
     }
 }

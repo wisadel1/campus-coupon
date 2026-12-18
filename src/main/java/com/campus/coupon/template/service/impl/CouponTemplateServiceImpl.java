@@ -9,6 +9,7 @@ import com.campus.coupon.common.PageResponse;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
 import com.campus.coupon.template.constant.TemplateRedisKeys;
 import com.campus.coupon.template.dto.StockResponse;
+import com.campus.coupon.template.dto.TemplateClaimMeta;
 import com.campus.coupon.template.dto.TemplateCreateRequest;
 import com.campus.coupon.template.dto.TemplateResponse;
 import com.campus.coupon.template.entity.CouponTemplate;
@@ -33,6 +34,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -53,6 +55,9 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     private boolean templateDetailCacheEnabled;
 
     private final ConcurrentHashMap<String, CompletableFuture<TemplateResponse>> inFlightDetailLoads =
+            new ConcurrentHashMap<>();
+
+    private final ConcurrentHashMap<String, CompletableFuture<TemplateClaimMeta>> inFlightClaimMetaLoads =
             new ConcurrentHashMap<>();
 
     @Override
@@ -94,39 +99,28 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
             return toResponse(getTemplateByNo(templateNo));
         }
 
-        String key = TemplateRedisKeys.detailKey(templateNo);
+        return loadWithSingleflightAndCache(
+                TemplateRedisKeys.detailKey(templateNo),
+                templateNo,
+                TemplateResponse.class,
+                inFlightDetailLoads,
+                this::toResponse
+        );
+    }
 
-        // 1. 无锁并发读缓存
-        TemplateResponse cached = readDetailCacheOrThrow(key);
-        if (cached != null) {
-            return cached;
+    @Override
+    public TemplateClaimMeta getClaimMetaByTemplateNo(String templateNo) {
+        if (!templateDetailCacheEnabled) {
+            return toClaimMeta(getTemplateByNo(templateNo));
         }
 
-        // 2. Singleflight 请求合并：同一 templateNo 只放一个在途请求回源查库
-        CompletableFuture<TemplateResponse> newFuture = new CompletableFuture<>();
-        CompletableFuture<TemplateResponse> existingFuture =
-                inFlightDetailLoads.putIfAbsent(templateNo, newFuture);
-        if (existingFuture != null) {
-            return awaitInFlight(existingFuture);
-        }
-
-        try {
-            // Double-Check：防止上一个刚结束的请求已写好缓存
-            TemplateResponse doubleChecked = readDetailCacheOrThrow(key);
-            if (doubleChecked != null) {
-                newFuture.complete(doubleChecked);
-                return doubleChecked;
-            }
-
-            TemplateResponse response = loadFromDbAndWriteCache(templateNo, key);
-            newFuture.complete(response);
-            return response;
-        } catch (Throwable t) {
-            newFuture.completeExceptionally(t);
-            throw t;
-        } finally {
-            inFlightDetailLoads.remove(templateNo, newFuture);
-        }
+        return loadWithSingleflightAndCache(
+                TemplateRedisKeys.claimMetaKey(templateNo),
+                templateNo,
+                TemplateClaimMeta.class,
+                inFlightClaimMetaLoads,
+                this::toClaimMeta
+        );
     }
 
     @Override
@@ -174,7 +168,8 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
                                         existing.getId(), stockDelta, e);
                             }
                         }
-                        evictDetailCacheSafely(templateNo);
+                        evictCacheSafely(TemplateRedisKeys.detailKey(templateNo), templateNo);
+                        evictCacheSafely(TemplateRedisKeys.claimMetaKey(templateNo), templateNo);
                     }
                 }
         );
@@ -206,12 +201,48 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         return response;
     }
 
-    private TemplateResponse readDetailCacheOrThrow(String key) {
+    private <T> T loadWithSingleflightAndCache(
+            String cacheKey,
+            String templateNo,
+            Class<T> type,
+            ConcurrentHashMap<String, CompletableFuture<T>> inFlightMap,
+            Function<CouponTemplate, T> mapper
+    ) {
+        T cached = readCacheOrThrow(cacheKey, type);
+        if (cached != null) {
+            return cached;
+        }
+
+        CompletableFuture<T> newFuture = new CompletableFuture<>();
+        CompletableFuture<T> existingFuture = inFlightMap.putIfAbsent(templateNo, newFuture);
+        if (existingFuture != null) {
+            return awaitInFlight(existingFuture);
+        }
+
+        try {
+            T doubleChecked = readCacheOrThrow(cacheKey, type);
+            if (doubleChecked != null) {
+                newFuture.complete(doubleChecked);
+                return doubleChecked;
+            }
+
+            T loaded = loadFromDbAndWriteCache(templateNo, cacheKey, mapper);
+            newFuture.complete(loaded);
+            return loaded;
+        } catch (Throwable t) {
+            newFuture.completeExceptionally(t);
+            throw t;
+        } finally {
+            inFlightMap.remove(templateNo, newFuture);
+        }
+    }
+
+    private <T> T readCacheOrThrow(String key, Class<T> type) {
         String cached;
         try {
             cached = stringRedisTemplate.opsForValue().get(key);
         } catch (DataAccessException e) {
-            log.warn("读取模板详情缓存失败，降级直查数据库：key={}", key, e);
+            log.warn("读取模板缓存失败，降级直查数据库：key={}", key, e);
             return null;
         }
         if (cached == null) {
@@ -221,14 +252,18 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
             throw new BusinessException(ErrorCode.TEMPLATE_NOT_FOUND);
         }
         try {
-            return JSON.parseObject(cached, TemplateResponse.class);
+            return JSON.parseObject(cached, type);
         } catch (Exception e) {
-            log.warn("模板详情缓存反序列化失败，回源重建：key={}", key, e);
+            log.warn("模板缓存反序列化失败，回源重建：key={}", key, e);
             return null;
         }
     }
 
-    private TemplateResponse loadFromDbAndWriteCache(String templateNo, String key) {
+    private <T> T loadFromDbAndWriteCache(
+            String templateNo,
+            String key,
+            Function<CouponTemplate, T> mapper
+    ) {
         CouponTemplate template = couponTemplateMapper.selectOne(
                 new LambdaQueryWrapper<CouponTemplate>()
                         .eq(CouponTemplate::getTemplateNo, templateNo)
@@ -238,36 +273,35 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
             throw new BusinessException(ErrorCode.TEMPLATE_NOT_FOUND);
         }
 
-        TemplateResponse response = toResponse(template);
+        T dto = mapper.apply(template);
         Duration jitterTtl = DETAIL_CACHE_TTL.plusSeconds(
                 ThreadLocalRandom.current().nextInt(120)
         );
-        writeCacheSafely(key, JSON.toJSONString(response), jitterTtl);
-        return response;
+        writeCacheSafely(key, JSON.toJSONString(dto), jitterTtl);
+        return dto;
     }
 
     private void writeCacheSafely(String key, String value, Duration ttl) {
         try {
             stringRedisTemplate.opsForValue().set(key, value, ttl);
         } catch (DataAccessException e) {
-            log.warn("写入模板详情缓存失败（不影响本次返回）：key={}", key, e);
+            log.warn("写入模板缓存失败（不影响本次返回）：key={}", key, e);
         }
     }
 
-    private void evictDetailCacheSafely(String templateNo) {
-        String key = TemplateRedisKeys.detailKey(templateNo);
+    private void evictCacheSafely(String key, String templateNo) {
         for (int attempt = 1; attempt <= 2; attempt++) {
             try {
                 stringRedisTemplate.delete(key);
                 return;
             } catch (DataAccessException e) {
-                log.warn("删除模板详情缓存失败（第{}次尝试）：templateNo={}", attempt, templateNo, e);
+                log.warn("删除模板缓存失败（第{}次尝试）：templateNo={}, key={}", attempt, templateNo, key, e);
             }
         }
-        log.error("删除模板详情缓存最终失败，等待TTL过期或人工清理：templateNo={}", templateNo);
+        log.error("删除模板缓存最终失败，等待TTL过期或人工清理：templateNo={}, key={}", templateNo, key);
     }
 
-    private TemplateResponse awaitInFlight(CompletableFuture<TemplateResponse> future) {
+    private <T> T awaitInFlight(CompletableFuture<T> future) {
         try {
             return future.get(SINGLEFLIGHT_WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
@@ -297,6 +331,16 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         resp.setValidEnd(template.getValidEnd());
         resp.setStatus(template.getStatus());
         return resp;
+    }
+
+    private TemplateClaimMeta toClaimMeta(CouponTemplate template){
+        TemplateClaimMeta meta = new TemplateClaimMeta();
+        meta.setId(template.getId());
+        meta.setTemplateNo(template.getTemplateNo());
+        meta.setStatus(template.getStatus());
+        meta.setValidStart(template.getValidStart());
+        meta.setValidEnd(template.getValidEnd());
+        return meta;
     }
 
     private String generateTemplateNo(){

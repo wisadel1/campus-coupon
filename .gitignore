@@ -24,6 +24,7 @@ Thumbs.db
 #配置中的敏感信息
 application.yml
 application.properties
+.env
 
 ### Eclipse ###
 .apt_generated
@@ -47,3 +48,4 @@ build/
 ### VS Code ###
 .vscode/
 src/main/resources/application.yml
+benchmark-results/
