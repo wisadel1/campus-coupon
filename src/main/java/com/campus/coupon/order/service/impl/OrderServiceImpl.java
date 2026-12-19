@@ -2,6 +2,7 @@ package com.campus.coupon.order.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.coupon.entity.UserCoupon;
@@ -12,14 +13,19 @@ import com.campus.coupon.order.dto.OrderResponse;
 import com.campus.coupon.order.entity.Order;
 import com.campus.coupon.order.mapper.OrderMapper;
 import com.campus.coupon.order.service.OrderService;
+import com.campus.coupon.template.entity.CouponTemplate;
+import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
@@ -36,6 +42,12 @@ public class OrderServiceImpl implements OrderService {
 
     @Resource
     private TransactionTemplate transactionTemplate;
+
+    @Autowired(required = false)
+    private CouponTemplateMapper couponTemplateMapper;
+
+    @Autowired(required = false)
+    private InvariantOpsAlertClient alertClient;
 
     @Override
     public OrderResponse createOrder(OrderCreateRequest request){
@@ -131,6 +143,16 @@ public class OrderServiceImpl implements OrderService {
 
             if(couponRows != 1){
                 log.error("订单[{}]取消回滚优惠券失败，触发事务回滚：reason={}", orderNo, reason);
+                Map<String, Object> metadata = new HashMap<>();
+                metadata.put("orderNo", orderNo);
+                metadata.put("couponNo", order.getCouponNo());
+                metadata.put("reason", reason);
+                notifyOrderAlert(
+                        "ORDER_ROLLBACK_FAILED",
+                        order.getTemplateId(),
+                        String.format("订单[%s]取消回滚优惠券失败: reason=%s", orderNo, reason),
+                        metadata
+                );
                 throw new BusinessException(ErrorCode.ORDER_COUPON_ROLLBACK_FAILED);
             }
 
@@ -163,7 +185,43 @@ public class OrderServiceImpl implements OrderService {
             return "PAID";
         }
         log.warn("订单[{}]当前状态为{}，无法流转为PAID，需触发退款", orderNo, current.getStatus());
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("orderNo", orderNo);
+        metadata.put("orderStatus", current.getStatus());
+        metadata.put("couponNo", current.getCouponNo());
+        notifyOrderAlert(
+                "ORDER_REFUND_REQUIRED",
+                current.getTemplateId(),
+                String.format("订单[%s]当前状态为%s仍收到支付回调，需退款核查", orderNo, current.getStatus()),
+                metadata
+        );
         return "REFUND_REQUIRED";
+    }
+
+    private void notifyOrderAlert(
+            String anomalyType,
+            Long templateId,
+            String message,
+            Map<String, Object> metadata
+    ) {
+        if (alertClient == null || couponTemplateMapper == null || templateId == null) {
+            return;
+        }
+        try {
+            CouponTemplate template = couponTemplateMapper.selectById(templateId);
+            if (template != null && template.getTemplateNo() != null) {
+                alertClient.reportAnomalyAsync(
+                        "ORDER_SERVICE",
+                        anomalyType,
+                        template.getTemplateNo(),
+                        "CRITICAL",
+                        message,
+                        metadata
+                );
+            }
+        } catch (Exception e) {
+            log.warn("构造订单告警失败（已忽略）：anomalyType={}, templateId={}", anomalyType, templateId, e);
+        }
     }
 
     private OrderResponse toResponse(Order order){

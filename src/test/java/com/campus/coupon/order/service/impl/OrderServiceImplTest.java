@@ -2,6 +2,7 @@ package com.campus.coupon.order.service.impl;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.coupon.entity.UserCoupon;
@@ -11,6 +12,8 @@ import com.campus.coupon.order.dto.OrderCreateRequest;
 import com.campus.coupon.order.dto.OrderResponse;
 import com.campus.coupon.order.entity.Order;
 import com.campus.coupon.order.mapper.OrderMapper;
+import com.campus.coupon.template.entity.CouponTemplate;
+import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,6 +57,12 @@ class OrderServiceImplTest {
 
     @Mock
     private TransactionTemplate transactionTemplate;
+
+    @Mock
+    private CouponTemplateMapper couponTemplateMapper;
+
+    @Mock
+    private InvariantOpsAlertClient alertClient;
 
     @InjectMocks
     private OrderServiceImpl orderService;
@@ -196,12 +205,26 @@ class OrderServiceImplTest {
         when(orderMapper.update(eq(null), any())).thenReturn(0);
         Order cancelled = new Order();
         cancelled.setOrderNo("0123");
+        cancelled.setTemplateId(10L);
+        cancelled.setCouponNo("C1001");
         cancelled.setStatus(OrderStatus.CANCELLED);
         when(orderMapper.selectOne(any())).thenReturn(cancelled);
+        CouponTemplate template = new CouponTemplate();
+        template.setId(10L);
+        template.setTemplateNo("T202601");
+        when(couponTemplateMapper.selectById(10L)).thenReturn(template);
 
         String result = orderService.handlePayCallback("0123");
 
         assertEquals("REFUND_REQUIRED", result);
+        verify(alertClient).reportAnomalyAsync(
+                eq("ORDER_SERVICE"),
+                eq("ORDER_REFUND_REQUIRED"),
+                eq("T202601"),
+                eq("CRITICAL"),
+                any(),
+                any()
+        );
     }
 
     @Test

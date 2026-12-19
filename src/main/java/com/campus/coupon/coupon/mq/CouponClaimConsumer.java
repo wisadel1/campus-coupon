@@ -2,6 +2,7 @@ package com.campus.coupon.coupon.mq;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
 import com.campus.coupon.coupon.config.CouponRabbitConfig;
@@ -15,11 +16,13 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
+import java.util.Map;
 
 /**
  * 异步领券消息消费者与死信补偿消费者。
@@ -38,6 +41,9 @@ public class CouponClaimConsumer {
 
     @Resource
     private CouponClaimStateHelper claimStateHelper;
+
+    @Autowired(required = false)
+    private InvariantOpsAlertClient alertClient;
 
     @RabbitListener(queues = CouponRabbitConfig.CLAIM_QUEUE)
     public void consumeClaim(CouponClaimMessage message) {
@@ -99,6 +105,20 @@ public class CouponClaimConsumer {
                 "死信队列补偿回滚"
         );
         claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.FAILED);
+        if (alertClient != null && message.getTemplateNo() != null) {
+            alertClient.reportAnomalyAsync(
+                    "CLAIM_DLQ",
+                    "CLAIM_DLQ",
+                    message.getTemplateNo(),
+                    "HIGH",
+                    "领券消息重试耗尽进入死信队列并已补偿回滚: couponNo=" + message.getCouponNo(),
+                    Map.of(
+                            "couponNo", message.getCouponNo(),
+                            "templateId", message.getTemplateId(),
+                            "userId", message.getUserId()
+                    )
+            );
+        }
     }
 
     private void handleDuplicateKey(CouponClaimMessage message, DuplicateKeyException e) {

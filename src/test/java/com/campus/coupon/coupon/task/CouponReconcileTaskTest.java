@@ -2,6 +2,7 @@ package com.campus.coupon.coupon.task;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
 import com.campus.coupon.template.entity.CouponTemplate;
 import com.campus.coupon.template.mapper.CouponTemplateMapper;
@@ -38,6 +39,9 @@ class CouponReconcileTaskTest {
 
     @Mock
     private ValueOperations<String, String> valueOperations;
+
+    @Mock
+    private InvariantOpsAlertClient alertClient;
 
     @InjectMocks
     private CouponReconcileTask couponReconcileTask;
@@ -101,5 +105,43 @@ class CouponReconcileTaskTest {
         verify(couponTemplateMapper, times(2)).selectList(any());
         verify(valueOperations).get(CouponRedisKeys.stockKey(1L));
         verify(valueOperations).get(CouponRedisKeys.stockKey(2L));
+        verify(alertClient).reportAnomalyAsync(
+                org.mockito.ArgumentMatchers.eq("RECONCILE_TASK"),
+                org.mockito.ArgumentMatchers.eq("REDIS_STOCK_INVALID"),
+                org.mockito.ArgumentMatchers.eq("T_BAD"),
+                org.mockito.ArgumentMatchers.eq("HIGH"),
+                anyString(),
+                any()
+        );
+    }
+
+    @Test
+    void reconcile_stockDrift_reportsAlert() {
+        CouponTemplate t = new CouponTemplate();
+        t.setId(3L);
+        t.setTemplateNo("T_DRIFT");
+        t.setTotalQuantity(100);
+        t.setIssuedQuantity(30); // dbRemaining = 70
+        t.setStatus(1);
+
+        when(couponTemplateMapper.selectList(any()))
+                .thenReturn(List.of(t))
+                .thenReturn(Collections.emptyList());
+        when(valueOperations.get(CouponRedisKeys.stockKey(3L))).thenReturn("65");
+
+        couponReconcileTask.reconcile();
+
+        verify(alertClient).reportAnomalyAsync(
+                org.mockito.ArgumentMatchers.eq("RECONCILE_TASK"),
+                org.mockito.ArgumentMatchers.eq("STOCK_DRIFT"),
+                org.mockito.ArgumentMatchers.eq("T_DRIFT"),
+                org.mockito.ArgumentMatchers.eq("HIGH"),
+                anyString(),
+                org.mockito.ArgumentMatchers.eq(java.util.Map.of(
+                        "redisStock", 65L,
+                        "dbRemaining", 70,
+                        "diff", -5L
+                ))
+        );
     }
 }

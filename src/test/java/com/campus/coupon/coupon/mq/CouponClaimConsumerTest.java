@@ -2,6 +2,7 @@ package com.campus.coupon.coupon.mq;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.coupon.constant.ClaimStatus;
 import com.campus.coupon.coupon.entity.UserCoupon;
 import com.campus.coupon.coupon.mapper.UserCouponMapper;
@@ -47,6 +48,9 @@ class CouponClaimConsumerTest {
 
     @Mock
     private CouponClaimStateHelper claimStateHelper;
+
+    @Mock
+    private InvariantOpsAlertClient alertClient;
 
     @InjectMocks
     private CouponClaimConsumer consumer;
@@ -149,13 +153,21 @@ class CouponClaimConsumerTest {
     }
 
     @Test
-    void consumeDeadLetter_notLandedInDb_rollsBackRedisClaimAndMarksFailed() {
+    void consumeDeadLetter_notLandedInDb_rollsBackRedisClaimMarksFailedAndReportsAlert() {
         when(userCouponMapper.selectOne(any())).thenReturn(null);
 
         consumer.consumeDeadLetter(message);
 
         verify(claimStateHelper).rollbackRedisClaim(eq(10L), eq(1001L), any());
         verify(claimStateHelper).markClaimStatus("C202612170001", ClaimStatus.FAILED);
+        verify(alertClient).reportAnomalyAsync(
+                eq("CLAIM_DLQ"),
+                eq("CLAIM_DLQ"),
+                eq("T202601"),
+                eq("HIGH"),
+                any(),
+                any()
+        );
     }
 
     @Test
