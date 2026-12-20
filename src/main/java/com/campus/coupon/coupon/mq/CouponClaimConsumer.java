@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.campus.coupon.agent.client.InvariantOpsAlertClient;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
+import com.campus.coupon.common.TraceIdFilter;
 import com.campus.coupon.coupon.config.CouponRabbitConfig;
 import com.campus.coupon.coupon.constant.ClaimStatus;
 import com.campus.coupon.coupon.entity.UserCoupon;
@@ -14,6 +15,7 @@ import com.campus.coupon.template.entity.CouponTemplate;
 import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,6 +54,7 @@ public class CouponClaimConsumer {
             throw new AmqpRejectAndDontRequeueException("领券消息缺少必填字段，直接拒绝入死信");
         }
 
+        String prevTrace = bindTraceId(message.getTraceId());
         try {
             UserCoupon userCoupon = buildUserCoupon(message);
             transactionTemplate.executeWithoutResult(status -> {
@@ -77,6 +80,8 @@ public class CouponClaimConsumer {
                     "数据库真实库存不足"
             );
             claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.FAILED);
+        } finally {
+            restoreTraceId(prevTrace);
         }
     }
 
@@ -88,36 +93,57 @@ public class CouponClaimConsumer {
             return;
         }
 
-        UserCoupon landed = userCouponMapper.selectOne(new LambdaQueryWrapper<UserCoupon>()
-                .eq(UserCoupon::getCouponNo, message.getCouponNo()));
-        if (landed != null) {
-            log.info("死信检查发现券已成功落库，修补状态为SUCCESS并跳过回滚：couponNo={}",
-                    message.getCouponNo());
-            claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.SUCCESS);
-            return;
-        }
+        String prevTrace = bindTraceId(message.getTraceId());
+        try {
+            UserCoupon landed = userCouponMapper.selectOne(new LambdaQueryWrapper<UserCoupon>()
+                    .eq(UserCoupon::getCouponNo, message.getCouponNo()));
+            if (landed != null) {
+                log.info("死信检查发现券已成功落库，修补状态为SUCCESS并跳过回滚：couponNo={}",
+                        message.getCouponNo());
+                claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.SUCCESS);
+                return;
+            }
 
-        log.error("领券消息重试耗尽进入死信队列，执行Redis补偿回滚：couponNo={}, templateId={}, userId={}",
-                message.getCouponNo(), message.getTemplateId(), message.getUserId());
-        claimStateHelper.rollbackRedisClaim(
-                message.getTemplateId(),
-                message.getUserId(),
-                "死信队列补偿回滚"
-        );
-        claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.FAILED);
-        if (alertClient != null && message.getTemplateNo() != null) {
-            alertClient.reportAnomalyAsync(
-                    "CLAIM_DLQ",
-                    "CLAIM_DLQ",
-                    message.getTemplateNo(),
-                    "HIGH",
-                    "领券消息重试耗尽进入死信队列并已补偿回滚: couponNo=" + message.getCouponNo(),
-                    Map.of(
-                            "couponNo", message.getCouponNo(),
-                            "templateId", message.getTemplateId(),
-                            "userId", message.getUserId()
-                    )
+            log.error("领券消息重试耗尽进入死信队列，执行Redis补偿回滚：couponNo={}, templateId={}, userId={}",
+                    message.getCouponNo(), message.getTemplateId(), message.getUserId());
+            claimStateHelper.rollbackRedisClaim(
+                    message.getTemplateId(),
+                    message.getUserId(),
+                    "死信队列补偿回滚"
             );
+            claimStateHelper.markClaimStatus(message.getCouponNo(), ClaimStatus.FAILED);
+            if (alertClient != null && message.getTemplateNo() != null) {
+                alertClient.reportAnomalyAsync(
+                        "CLAIM_DLQ",
+                        "CLAIM_DLQ",
+                        message.getTemplateNo(),
+                        "HIGH",
+                        "领券消息重试耗尽进入死信队列并已补偿回滚: couponNo=" + message.getCouponNo(),
+                        Map.of(
+                                "couponNo", message.getCouponNo(),
+                                "templateId", message.getTemplateId(),
+                                "userId", message.getUserId()
+                        )
+                );
+            }
+        } finally {
+            restoreTraceId(prevTrace);
+        }
+    }
+
+    private String bindTraceId(String traceId) {
+        String prev = MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY);
+        if (traceId != null && !traceId.isBlank()) {
+            MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, traceId);
+        }
+        return prev;
+    }
+
+    private void restoreTraceId(String prev) {
+        if (prev != null) {
+            MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, prev);
+        } else {
+            MDC.remove(TraceIdFilter.MDC_TRACE_ID_KEY);
         }
     }
 

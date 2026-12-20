@@ -19,4 +19,16 @@ public class CouponClaimMessage {
     private Long userId;
     private LocalDateTime expireTime;
     private LocalDateTime createdAt;
+    private String traceId;
+
+    public CouponClaimMessage(
+            String couponNo,
+            Long templateId,
+            String templateNo,
+            Long userId,
+            LocalDateTime expireTime,
+            LocalDateTime createdAt
+    ) {
+        this(couponNo, templateId, templateNo, userId, expireTime, createdAt, null);
+    }
 }

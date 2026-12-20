@@ -1,6 +1,7 @@
 package com.campus.coupon.agent.client;
 
 import com.campus.coupon.agent.dto.request.AlertWebhookPayload;
+import com.campus.coupon.common.TraceIdFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.Test;
@@ -8,6 +9,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.MDC;
 
 import java.io.IOException;
 import java.net.http.HttpClient;
@@ -68,13 +70,19 @@ class InvariantOpsAlertClientTest {
                 objectMapper, httpClient, executorService, true, "http://localhost:8000/", "shared-key", 2000
         );
 
-        client.reportAnomalyAsync("RECONCILE_TASK", "STOCK_DRIFT", "T202601", "HIGH", "库存差异", Map.of("diff", -5));
+        MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, "tr_java_001");
+        try {
+            client.reportAnomalyAsync("RECONCILE_TASK", "STOCK_DRIFT", "T202601", "HIGH", "库存差异", Map.of("diff", -5));
+        } finally {
+            MDC.remove(TraceIdFilter.MDC_TRACE_ID_KEY);
+        }
 
         ArgumentCaptor<HttpRequest> reqCaptor = ArgumentCaptor.forClass(HttpRequest.class);
         verify(httpClient).send(reqCaptor.capture(), any());
         HttpRequest sent = reqCaptor.getValue();
         assertEquals("http://localhost:8000/alerts/webhook", sent.uri().toString());
         assertEquals("shared-key", sent.headers().firstValue("X-Agent-Api-Key").orElse(""));
+        assertEquals("tr_java_001", sent.headers().firstValue(TraceIdFilter.TRACE_ID_HEADER).orElse(""));
 
         String json = objectMapper.writeValueAsString(AlertWebhookPayload.builder()
                 .source("RECONCILE_TASK")

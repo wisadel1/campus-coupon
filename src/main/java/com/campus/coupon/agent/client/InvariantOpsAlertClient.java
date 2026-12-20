@@ -1,9 +1,11 @@
 package com.campus.coupon.agent.client;
 
 import com.campus.coupon.agent.dto.request.AlertWebhookPayload;
+import com.campus.coupon.common.TraceIdFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -110,8 +112,10 @@ public class InvariantOpsAlertClient {
                 || isBlank(baseUrl) || isBlank(apiKey)) {
             return;
         }
+        // 在提交线程捕获 MDC traceId，防止异步线程池丢失 ThreadLocal 上下文
+        String traceId = MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY);
         try {
-            executor.execute(() -> sendBlocking(payload));
+            executor.execute(() -> sendBlocking(payload, traceId));
         } catch (Exception e) {
             log.warn("提交InvariantOps告警任务失败（已忽略，不影响主流程）：templateNo={}, anomalyType={}",
                     payload.getTemplateNo(), payload.getAnomalyType(), e);
@@ -119,13 +123,25 @@ public class InvariantOpsAlertClient {
     }
 
     void sendBlocking(AlertWebhookPayload payload) {
+        sendBlocking(payload, MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY));
+    }
+
+    void sendBlocking(AlertWebhookPayload payload, String traceId) {
+        String prevTrace = MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY);
+        if (!isBlank(traceId)) {
+            MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, traceId);
+        }
         try {
             String body = objectMapper.writeValueAsString(payload);
-            HttpRequest request = HttpRequest.newBuilder()
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(baseUrl + "/alerts/webhook"))
                     .timeout(Duration.ofMillis(timeoutMs))
                     .header("Content-Type", "application/json")
-                    .header("X-Agent-Api-Key", apiKey)
+                    .header("X-Agent-Api-Key", apiKey);
+            if (!isBlank(traceId)) {
+                reqBuilder.header(TraceIdFilter.TRACE_ID_HEADER, traceId);
+            }
+            HttpRequest request = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build();
 
@@ -143,6 +159,12 @@ public class InvariantOpsAlertClient {
             }
             log.warn("InvariantOps告警上报失败（已隔离）：templateNo={}, anomalyType={}, err={}",
                     payload.getTemplateNo(), payload.getAnomalyType(), e.getMessage());
+        } finally {
+            if (prevTrace != null) {
+                MDC.put(TraceIdFilter.MDC_TRACE_ID_KEY, prevTrace);
+            } else {
+                MDC.remove(TraceIdFilter.MDC_TRACE_ID_KEY);
+            }
         }
     }
 

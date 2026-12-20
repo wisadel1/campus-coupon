@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.campus.coupon.common.BusinessException;
 import com.campus.coupon.common.ErrorCode;
+import com.campus.coupon.common.TraceIdFilter;
 import com.campus.coupon.coupon.constant.ClaimStatus;
 import com.campus.coupon.coupon.constant.CouponRedisKeys;
 import com.campus.coupon.coupon.dto.ClaimRequest;
@@ -19,6 +20,7 @@ import com.campus.coupon.template.mapper.CouponTemplateMapper;
 import com.campus.coupon.template.service.CouponTemplateService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
@@ -109,7 +111,8 @@ public class CouponClaimServiceImpl implements CouponClaimService {
                     template.getTemplateNo(),
                     request.getUserId(),
                     template.getValidEnd(),
-                    now
+                    now,
+                    MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY)
             );
             couponClaimProducer.sendClaimMessage(message);
             return couponNo;
